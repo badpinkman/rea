@@ -2,17 +2,29 @@ name: Sync Fork
 
 on:
   schedule:
-    # 每天北京时间早上 08:00 自动执行（GitHub 用的是 UTC 时间，00:00 + 8小时 = 08:00）
+    # 每天北京时间 08:00 自动执行
     - cron: '0 0 * * *'
-  workflow_dispatch: # 加上这行，方便你随时在网页上手动点按钮运行
+  workflow_dispatch:
 
 permissions:
   contents: write
+  actions: write
 
 jobs:
   sync:
     runs-on: ubuntu-latest
     steps:
+      - name: Disable other workflows
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh api --paginate "/repos/${{ github.repository }}/actions/workflows" \
+            --jq '.workflows[] | select(.state == "active" and .path != ".github/workflows/sync-upstream.yml" and .name != "Sync Fork") | "\(.id) \(.name)"' \
+          | while read -r id name; do
+              echo "正在停用: $name ($id)"
+              gh api --method PUT "/repos/${{ github.repository }}/actions/workflows/$id/disable" || true
+            done
+
       - name: Sync with upstream
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
