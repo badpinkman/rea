@@ -1,0 +1,24 @@
+name: Sync Fork
+
+on:
+  schedule:
+    # 每天北京时间早上 08:00 自动执行（GitHub 用的是 UTC 时间，00:00 + 8小时 = 08:00）
+    - cron: '0 0 * * *'
+  workflow_dispatch: # 加上这行，方便你随时在网页上手动点按钮运行
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Sync with upstream
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh api \
+            --method POST \
+            -H "Accept: application/vnd.github+json" \
+            /repos/${{ github.repository }}/merge-upstream \
+            -f branch="main"
