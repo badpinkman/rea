@@ -1,9 +1,17 @@
 import { expectZipPackageShortfall } from "../../tests/support/expectZipPackageShortfall.js";
+import {
+  CPU,
+  fatImage,
+  machoImage,
+} from "../artifacts/apple/MachoImage.fixture.js";
+import { javaClassFile } from "../../tests/fixtures/javaClassFile.js";
 import { expectZipEnumerationEntryLimit } from "../../tests/support/expectZipEnumerationEntryLimit.js";
 import { expectXmlElementDepthRefusal } from "../../tests/support/expectXmlElementDepthRefusal.js";
 import { ParseFailureError } from "../domain/parseFailure.js";
 import { XML_ELEMENT_DEPTH_LIMIT } from "../domain/xmlDocument.js";
 import { expect, it, onTestFinished, vi } from "vitest";
+
+import { closedAfterTest } from "../../tests/support/closedAfterTest.js";
 import { sha256 as digestOf } from "../../tests/support/sha256.js";
 import { fixtureArtifact } from "../../tests/fixtures/artifactEvidence.js";
 import { writeFile } from "node:fs/promises";
@@ -155,6 +163,35 @@ it("hashes bundled shared libraries without execute bits", async () => {
     ]),
   );
   expect(report.member_kind_counts.executable).toBe(2);
+});
+
+it("distinguishes JVM bytecode from universal Mach-O members", async () => {
+  const slices = [CPU.arm64, CPU.x86_64].map((cpu) => ({
+    cpu,
+    bytes: machoImage({ cpu }),
+  }));
+  const report = await inspect({
+    extraBinaryMembers: {
+      "extension/Hello.class": javaClassFile(),
+      "extension/universal.node": fatImage(slices),
+      "extension/wide.node": fatImage(slices, true),
+      "extension/swapped.node": fatImage(slices, true, true),
+    },
+    binaryMemberModes: { "extension/Hello.class": 0o100755 },
+  });
+  expect(
+    Object.fromEntries(
+      report.interesting_members.map((member) => [
+        member.path,
+        member.classification,
+      ]),
+    ),
+  ).toEqual({
+    "extension/Hello.class": "inferred",
+    "extension/universal.node": "observed",
+    "extension/wide.node": "observed",
+    "extension/swapped.node": "observed",
+  });
 });
 
 it("reads identity from both manifests, activation, contributes and hashed members", async () => {
@@ -913,6 +950,41 @@ it("stops ZIP enumeration at the entry budget and reports the declared total", a
   );
 });
 
+it("applies the metadata byte budget separately to each manifest", async () => {
+  const maximum = 2048;
+  const packageJson = JSON.stringify({
+    ...basePackageJsonFields(),
+    main: "./out",
+    description: "p".repeat(1500),
+  });
+  const directoryManifest = JSON.stringify({
+    main: "./start.js",
+    padding: "q".repeat(1500),
+  });
+  const sizes = [defaultVsixManifest, packageJson, directoryManifest].map(
+    (text) => Buffer.byteLength(text),
+  );
+  const total = sizes.reduce((sum, size) => sum + size, 0);
+  expect(Math.max(...sizes)).toBeLessThanOrEqual(maximum);
+  expect(total).toBeGreaterThan(maximum);
+  const report = await inspect(
+    {
+      packageJson,
+      includeMain: false,
+      extraMembers: {
+        "extension/out/package.json": directoryManifest,
+        "extension/out/start.js": "exports.activate = () => {};",
+      },
+    },
+    { max_manifest_bytes: maximum },
+  );
+  expect(report.entry_points.main).toEqual({
+    path: "extension/out/start.js",
+    present: true,
+  });
+  expect(report.coverage.examined_manifest_bytes).toBe(total);
+});
+
 it("refuses a vsixmanifest larger than the metadata budget before reading it", async () => {
   const bytes = await vsixPackageFixture();
   await expect(
@@ -1019,17 +1091,13 @@ it("reports a deep vsixmanifest as the XML element-depth ceiling", async () => {
       vsixmanifest: `<PackageManifest>${"<a>".repeat(nested)}x${"</a>".repeat(nested)}</PackageManifest>`,
     }),
   );
-  const provider = new VsixPackageProvider();
-  try {
-    const result = await provider.inspect(
-      inspectVsixPackageInputSchema.parse({ path }),
-    );
-    expect(result.ok).toBe(false);
-    if (result.ok) return;
-    expectXmlElementDepthRefusal(result.error);
-  } finally {
-    await provider.close();
-  }
+  const provider = closedAfterTest(new VsixPackageProvider());
+  const result = await provider.inspect(
+    inspectVsixPackageInputSchema.parse({ path }),
+  );
+  expect(result.ok).toBe(false);
+  if (result.ok) return;
+  expectXmlElementDepthRefusal(result.error);
 });
 
 it("lists an oversize interesting member without a digest", async () => {
@@ -1578,6 +1646,30 @@ it.each(mainCases)(
       expect(
         report.limitations.filter((line) => line.startsWith("Entry point ")),
       ).toEqual([]);
+  },
+);
+
+it.each([
+  { browser: "web", members: ["web", "web.js"], selected: "web.js" },
+  { browser: "web", members: ["web"], selected: null },
+  { browser: "web.mjs", members: ["web.mjs.js"], selected: null },
+  { browser: "web.mjs", members: ["web.mjs"], selected: "web.mjs" },
+])(
+  "selects the exact web extension host entry point for $browser among $members",
+  async ({ browser, members, selected }) => {
+    const report = await inspect({
+      packageJson: JSON.stringify({
+        ...basePackageJsonFields(),
+        browser: `./out/${browser}`,
+      }),
+      extraMembers: Object.fromEntries(
+        members.map((member) => [`extension/out/${member}`, "/* fixture */"]),
+      ),
+    });
+    expect(report.entry_points.browser).toEqual({
+      path: `extension/out/${selected ?? browser}`,
+      present: selected !== null,
+    });
   },
 );
 
