@@ -77,6 +77,13 @@ diagnostic and kept as absent, so a malformed `edition` never silently becomes a
 pre-2024 default: edition-dependent interpretation such as `default_features`
 stays unknown while that diagnostic is present.
 
+The [package workspace field](https://doc.rust-lang.org/cargo/reference/manifest.html#the-workspace-field)
+points to a workspace root, for example `workspace = ".."` in `[package]`.
+REA reports `invalid-package-table` at that field if it is not a string or
+the same manifest also declares `[workspace]`. Coverage becomes partial.
+`is_workspace_root` still records whether the table exists. REA never opens
+the referenced workspace.
+
 For [edition 2024 or later](https://doc.rust-lang.org/edition-guide/rust-2024/cargo-table-key-names.html),
 Cargo rejects `dev_dependencies` and `build_dependencies`, including in
 target-specific tables. REA keeps the declarations and records an
@@ -192,7 +199,10 @@ The row at `/workspace/dependencies/serde` has `source: "registry"` and
 
 `max_file_bytes` and `max_fact_bytes` each default to 32 MiB and accept values
 from 1 byte up to 256 MiB. Raising `max_file_bytes` allows reading a larger
-manifest without raising `max_fact_bytes`. Retained facts are charged separately
+manifest without raising `max_fact_bytes`. A virtual workspace with only
+`resolver = "3"` needs two fact bytes for that string. If the manifest also
+declares a package resolver, only the reported workspace value counts.
+Retained facts are charged separately
 before they are stored, so a manifest small enough to read can still be refused
 with `details.limit` for `max_fact_bytes` rather than silently truncated;
 because parsing stops at the first excess inventory step, that refusal omits

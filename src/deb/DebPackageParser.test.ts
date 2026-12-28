@@ -37,9 +37,13 @@ import {
   XZ_DICTIONARY_MAX_BYTES,
 } from "./xzDecoder.js";
 import { zstandardWindowFrameFixture } from "../../tests/fixtures/zipZstandard.js";
-import { collectEntriesWithCoverage } from "../../tests/fixtures/artifactEntries.js";
+import {
+  collectEntriesWithCoverage,
+  readArtifactEntries,
+} from "../../tests/fixtures/artifactEntries.js";
 import { createTestTempFile } from "../../tests/fixtures/temporaryDirectory.js";
 import { ArArtifactReader } from "../artifacts/ArArtifactReader.js";
+import { TarArtifactReader } from "../artifacts/tar/TarArtifactReader.js";
 
 const artifact = (bytes: Uint8Array) => ({
   path: "/artifacts/hello.deb",
@@ -868,6 +872,17 @@ it("reports partial coverage when control.tar holds no control file", async () =
   expect(report.limitations).toContain("control.tar held no control file.");
 });
 
+it("reports each missing identity field in an empty control file", async () => {
+  const report = await parse(debPackageFixture({ controlText: "" }));
+  expect(report.coverage.status).toBe("partial");
+  expect(report.issues.map((issue) => issue.field)).toEqual([
+    "Package",
+    "Version",
+    "Architecture",
+  ]);
+  expect(report.limitations).not.toContain("control.tar held no control file.");
+});
+
 it("distinguishes an unreadable control file from a missing one", async () => {
   const report = await parse(
     debPackageFixture({
@@ -882,9 +897,9 @@ it("distinguishes an unreadable control file from a missing one", async () => {
     conffiles: { present: true, count: 1 },
   });
   expect(report.coverage.status).toBe("partial");
-  expect(report.issues).toContainEqual(
-    expect.objectContaining({ kind: "malformed", field: "control" }),
-  );
+  expect(report.issues).toMatchObject([
+    { kind: "malformed", field: "control" },
+  ]);
   expect(report.limitations).not.toContain("control.tar held no control file.");
 });
 
@@ -976,7 +991,7 @@ it("counts a hardlinked md5sums path as present in the inventory", async () => {
 });
 
 it.each(["x", "X"])(
-  "reads PAX records in %s headers by byte length, so a UTF-8 path keeps the next field",
+  "reads the zero-padded PAX record after a UTF-8 path in %s headers",
   async (type) => {
     const report = await parseDataEntries([
       { name: "./", type: "5", mode: 0o755, content: "" },
@@ -985,7 +1000,7 @@ it.each(["x", "X"])(
         type,
         content: Buffer.concat([
           paxRecord("path", "./usr/share/café"),
-          paxRecord("linkpath", "target"),
+          Buffer.from("00000025 linkpath=target\n"),
         ]),
       },
       { name: "./usr/share/cafe", type: "2", linkname: "ignored" },
@@ -1045,6 +1060,121 @@ it("refuses a GNU PAX sparse entry instead of reporting its stored name and size
   expect(error.kind).toBe("unsupported");
   expect(error.message).toMatch(/GNU sparse entry/u);
 });
+
+it.each([
+  ["SCHILY.realsize", "4097"],
+  ["SUN.holesdata", " 2 4"],
+] as const)("refuses a sparse PAX payload marked by %s", async (key, value) => {
+  const error = await expectFailure(
+    () =>
+      parseDataEntries([
+        {
+          name: "./PaxHeaders/image",
+          type: "x",
+          content: paxRecord(key, value),
+        },
+        { name: "./usr/share/image", content: "abcd" },
+      ]),
+    DebPackageFormatFailure,
+  );
+  expect(error.kind).toBe("unsupported");
+  expect(error.message).toContain(`${key.split(".")[0]} sparse entry`);
+});
+
+it.each([
+  ["SUN.holesdata", " 2 4"],
+  ["SCHILY.realsize", "4097"],
+  ["GNU.sparse.map", "0,4"],
+] as const)(
+  "honors a sparse PAX deletion after setting %s",
+  async (key, value) => {
+    const report = await parseDataEntries([
+      {
+        name: "./PaxHeaders/image",
+        type: "x",
+        content: Buffer.concat([paxRecord(key, value), paxRecord(key, "")]),
+      },
+      { name: "./usr/share/image", content: "abcd" },
+    ]);
+    expect(report.data_entries.at(-1)?.path).toBe("usr/share/image");
+  },
+);
+
+it("accepts a standalone GNU sparse map deletion", async () => {
+  const report = await parseDataEntries([
+    {
+      name: "./PaxHeaders/image",
+      type: "x",
+      content: paxRecord("GNU.sparse.map", ""),
+    },
+    { name: "./usr/share/image", content: "abcd" },
+  ]);
+  expect(report.data_entries.at(-1)?.path).toBe("usr/share/image");
+});
+
+it.each([
+  ["SCHILY.realsize", "4097", "SUN.holesdata", " 2 4"],
+  ["GNU.sparse.map", "0,4", "GNU.sparse.size", "4097"],
+] as const)(
+  "keeps other sparse PAX markers when clearing %s",
+  async (first, value, second, retained) => {
+    const error = await expectFailure(
+      () =>
+        parseDataEntries([
+          {
+            name: "./PaxHeaders/image",
+            type: "x",
+            content: Buffer.concat([
+              paxRecord(first, value),
+              paxRecord(second, retained),
+              paxRecord(first, ""),
+            ]),
+          },
+          { name: "./usr/share/image", content: "abcd" },
+        ]),
+      DebPackageFormatFailure,
+    );
+    expect(error.kind).toBe("unsupported");
+    expect(error.message).toContain(`${second.split(".")[0]} sparse entry`);
+  },
+);
+
+it.each([
+  ["SCHILY.realsize", "4097"],
+  ["SUN.holesdata", " 2 4"],
+  ["GNU.sparse.map", "0,4"],
+] as const)(
+  "applies global and local deletions of %s before reading the member",
+  async (key, value) => {
+    const set = globalPaxHeader(paxRecord(key, value));
+    const clear = globalPaxHeader(paxRecord(key, ""));
+    const localClear = {
+      name: "./PaxHeaders/a",
+      type: "x",
+      content: paxRecord(key, ""),
+    };
+    const first = { name: "./usr/share/a", content: "abcd" };
+    const second = { name: "./usr/share/b", content: "efgh" };
+    const report = await parseDataEntries([
+      set,
+      clear,
+      first,
+      set,
+      localClear,
+      second,
+    ]);
+    expect(report.data_entries.slice(-2).map(({ path }) => path)).toEqual([
+      "usr/share/a",
+      "usr/share/b",
+    ]);
+    const failure = await expectFailure(
+      () => parseDataEntries([set, localClear, first, second]),
+      DebPackageFormatFailure,
+    );
+    expect(failure.kind).toBe("unsupported");
+    expect(failure.partial?.data_entries.at(-1)?.path).toBe("usr/share/a");
+  },
+);
 
 it("refuses an old GNU sparse entry", async () => {
   const error = await expectFailure(
@@ -1311,6 +1441,48 @@ it("summarizes a saved report that lists the triggers file as a maintainer scrip
     package: "hello",
     maintainer_script_count: 6,
   });
+});
+
+it("checks relationship versions like Version and keeps valid alternatives", async () => {
+  const report = await parse(
+    debPackageFixture({
+      controlText: [
+        "Package: hello",
+        "Version: 1:2.0~rc1-3",
+        "Architecture: all",
+        "Depends: libold (>= 1:) | libnew:any (>= 1:2.0~rc1-3), libbad (= 1.0-), libspace (= 1.2 beta)",
+        "Breaks: broken (<< 2147483648:2.0)",
+      ].join("\n"),
+    }),
+  );
+  expect(report.coverage.status).toBe("partial");
+  expect(report.control?.relationships.depends).toMatchObject([
+    [
+      {
+        name: "libnew",
+        arch_qualifier: "any",
+        operator: ">=",
+        version: "1:2.0~rc1-3",
+      },
+    ],
+  ]);
+  expect(report.control?.relationships.breaks).toEqual([]);
+  expect(report.issues).toMatchObject([
+    {
+      kind: "malformed",
+      field: "Depends",
+      detail: unreadableRelationshipsDetail("Depends", 3, "libold (>= 1:)"),
+    },
+    {
+      kind: "malformed",
+      field: "Breaks",
+      detail: unreadableRelationshipsDetail(
+        "Breaks",
+        1,
+        "broken (<< 2147483648:2.0)",
+      ),
+    },
+  ]);
 });
 
 it("keeps an unreadable dependency alternative as an issue and reports partial coverage", async () => {
@@ -1795,6 +1967,50 @@ it("parses a long global PAX owner once rather than per entry", async () => {
   );
   expect(docs).toHaveLength(2048);
   expect(docs.every((entry) => entry.uid === 7 && entry.gid === 7)).toBe(true);
+});
+
+it("agrees with standalone tar on PAX owner IDs beyond the safe integer range", async () => {
+  const owners = (uid: string, gid: string) =>
+    Buffer.concat([paxRecord("uid", uid), paxRecord("gid", gid)]);
+  const large = "9007199254740992";
+  const header = { uid: 501, gid: 20 };
+  const data = tarArchive([
+    globalPaxHeader(owners(large, large)),
+    { name: "inherited", ...header },
+    {
+      name: "pax",
+      type: "x",
+      content: owners("", String(Number.MAX_SAFE_INTEGER)),
+    },
+    { name: "overridden", ...header },
+    { name: "restored", ...header },
+    globalPaxHeader(owners("", "")),
+    { name: "pax", type: "x", content: owners(large, large) },
+    { name: "local", ...header },
+    { name: "cleared", ...header },
+  ]);
+  const expected = [
+    { uid: null, gid: null },
+    { uid: 501, gid: Number.MAX_SAFE_INTEGER },
+    { uid: null, gid: null },
+    { uid: null, gid: null },
+    header,
+  ];
+  const path = await createTestTempFile("rea-deb-tar-", "data.tar", data);
+  const { entries } = await readArtifactEntries(new TarArtifactReader(path));
+  expect(entries.map((entry) => entry.formatMetadata)).toMatchObject(expected);
+  expect((await parseDataTar(data)).data_entries).toMatchObject(expected);
+});
+
+it("keeps unreadable PAX owner IDs unknown without dropping the file", async () => {
+  const data = tarArchive([
+    globalPaxHeader(paxRecord("uid", "bad")),
+    { name: "pax", type: "x", content: paxRecord("gid", "-1") },
+    { name: "file", uid: 501, gid: 20, content: "x" },
+  ]);
+  expect((await parseDataTar(data)).data_entries).toMatchObject([
+    { path: "file", uid: null, gid: null, size: 1 },
+  ]);
 });
 
 it("decodes fixed-width tar owners as UTF-8 and still honors PAX overrides", async () => {
